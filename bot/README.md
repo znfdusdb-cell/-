@@ -20,6 +20,14 @@ bash <(curl -fsSL https://raw.githubusercontent.com/znfdusdb-cell/-/claude/swing
 ## 레이더 (bot.scan)
 전 종목(보통주) 매일 스캔. 일봉은 VPS `~/.swingbot/cache.db`(sqlite)에만. 유동성(1,000원·거래대금 10억) → RS 백분위 70+ → 트렌드 템플레이트 1~7 → DART 실적(최근 2기간 영업이익 +25%, 매출 증가) → 하루 최대 10개 레이더 투입(actor=bot). 요약 sb_scans. 첫 실행은 전 종목 1년 반치라 15분 안팎.
 
+## 과거 자료 수집 (bot.history, 조회 전용)
+- `bot.daily` 맨 뒤에서 돈다. 출력은 VPS `~/.swingbot/bt/` 에만: `vkospi.csv`, `dart_fin.csv`, `dart_unmapped.csv`(고유번호 못 찾은 종목), 이어받기용 `history.db`. 레포·Supabase 에 올리지 않는다.
+- DART 는 하루 3,000건·한 번에 1시간까지, 다음 날 이어서. 다 받기 전엔 `dart_fin.csv` 를 만들지 않는다. 끝나면 다시 돌지 않는다.
+- `available_from` = 그 값을 실은 접수본(정정본이면 정정본)의 접수일 다음 거래일. 접수일을 확인 못 하면 빈칸 → 백테스트에서 뺀다. 정정 전 값은 복원되지 않는다.
+- 4분기는 연간 줄(reported, 누적만)과 계산 줄(derived_q4, 3개월만)이 따로다. 2014 비교값(comparative)은 누적만 있다(1분기는 3개월 = 누적).
+- 대상은 `bt/universe.csv` 가 있으면 그것, 없으면 한투 마스터 + DART 고유번호 파일에 남은 종목코드(이때 '생존편향 있음').
+- `python3 -m bot.history --status` : 줄 수, 기간, 연도별 종목 수, 정정 비율, 접수일 없는 줄 수.
+
 ## 연습 모드 (bot.live, 주문 없음 — 주문서 기록만)
 - `bot.daily` 끝에 `bot.live.watch`: 유니버스·보유 중 2단계+피봇 최대 40개 → sb_watchlist.
 - `python3 -m bot.live.loop` : 평일 08:50 크론 시작, 09:00~15:30 현재가 폴링. EN-1(피봇 돌파 + 11:00 기준 누적 거래량 ≥ 50일 평균 x 0.5)·EN-2(피봇 x 1.03 이하)·sb_can_buy → SZ-1 수량(리스크 1.25%, 손절 6%)·RR-1 2:1 → sb_orders_log(source='practice'). 연습 보유는 `~/.swingbot/practice_positions.json`, EX-1 손절 매도 주문서, EX-3 본전 이동은 `practice_events.jsonl`. 기록 `~/.swingbot/live.log`, 실패 알림 줄은 `live.alert`.
