@@ -112,6 +112,20 @@ class Kis:
             cur_end = date.fromisoformat(oldest) - timedelta(days=1)
         return name, [seen[k] for k in sorted(seen)]
 
+    # ---------- 업종·지수 일봉 (bot.history) ----------
+    def index_page(self, code: str, start: date, end: date) -> tuple[str | None, list[dict]]:
+        """국내업종 기간별시세 일봉 (inquire-daily-indexchartprice FHKUP03500100). (지수 이름, [{date, close}])"""
+        res = self._get("/uapi/domestic-stock/v1/quotations/inquire-daily-indexchartprice", "FHKUP03500100", {
+            "FID_COND_MRKT_DIV_CODE": "U", "FID_INPUT_ISCD": code,
+            "FID_INPUT_DATE_1": start.strftime("%Y%m%d"), "FID_INPUT_DATE_2": end.strftime("%Y%m%d"), "FID_PERIOD_DIV_CODE": "D",
+        })
+        out = []
+        for r in res.get("output2") or []:
+            d, c = (r.get("stck_bsop_date") or "").strip(), float(r.get("bstp_nmix_prpr") or 0)
+            if len(d) == 8 and c > 0:
+                out.append({"date": f"{d[:4]}-{d[4:6]}-{d[6:]}", "close": c})
+        return (res.get("output1") or {}).get("hts_kor_isnm"), out
+
 
 def parse_candles(code: str, rows: list[dict]) -> list[dict]:
     out = []

@@ -25,6 +25,11 @@ def main() -> int:
         watch.main()       # 연습 모드 장중 루프(bot.live.loop)가 내일 볼 종목
     except Exception as e:
         print("감시 목록 실패:", e)
+    try:
+        from . import history          # 과거 자료 수집(VKOSPI·DART). 불러오기부터 실패해도 위 단계와 반환값은 그대로
+        history.main([])
+    except (Exception, SystemExit) as e:
+        print("과거 자료 수집 실패:", type(e).__name__)     # 예외 글은 찍지 않는다(키가 든 주소 방지)
     return rc
 
 

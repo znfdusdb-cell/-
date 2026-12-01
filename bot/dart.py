@@ -23,9 +23,37 @@ def _get(url: str) -> bytes:
         return r.read()
 
 
+def mask(text, *secrets) -> str:
+    """로그·예외 글에서 키를 가린다(DART 키는 요청 주소 안에 들어간다)."""
+    text = str(text)
+    for s in secrets:
+        if s and len(s) >= 8:
+            text = text.replace(s, "***").replace(urllib.parse.quote_plus(s), "***")
+    return text
+
+
+def _call(key: str, path: str, params: dict, http=None) -> bytes:
+    try:
+        return (http or _get)(f"{BASE}/{path}?" + urllib.parse.urlencode({"crtfc_key": key, **params}))
+    except Exception as e:      # 원래 예외에 주소(키 포함)가 들어갈 수 있어 이어 붙이지 않는다
+        raise RuntimeError(mask(f"DART {path} {type(e).__name__}: {e}", key)) from None
+
+
+def get_json(key: str, path: str, params: dict, http=None) -> dict:
+    j = json.loads(_call(key, path, params, http).decode("utf-8"))
+    if j.get("status") not in ("000", "013"):      # 013 = 데이터 없음
+        raise RuntimeError(mask(f"DART {j.get('status')} {j.get('message')}", key))
+    return j
+
+
+def account_kind(name: str | None) -> str | None:
+    nm = (name or "").replace(" ", "")
+    return "op" if nm.startswith("영업이익") else "rev" if ("매출액" in nm or nm in ("영업수익", "수익(매출액)")) else None
+
+
 def corp_codes(key: str, http=None) -> dict:
     """종목코드 → DART 고유번호"""
-    raw = (http or _get)(f"{BASE}/corpCode.xml?crtfc_key={urllib.parse.quote(key)}")
+    raw = _call(key, "corpCode.xml", {}, http)
     z = zipfile.ZipFile(io.BytesIO(raw))
     root = ET.fromstring(z.read(z.namelist()[0]))
     out = {}
@@ -50,16 +78,10 @@ def multi(key: str, corp_list: list[str], year: int, reprt: str, http=None, paus
     """{corp_code: {'rev': x, 'op': y}} (연결 우선, 없으면 별도)"""
     out: dict[str, dict] = {}
     for i in range(0, len(corp_list), 100):
-        q = urllib.parse.urlencode({"crtfc_key": key, "corp_code": ",".join(corp_list[i:i + 100]), "bsns_year": str(year), "reprt_code": reprt})
-        j = json.loads((http or _get)(f"{BASE}/fnlttMultiAcnt.json?{q}").decode("utf-8"))
+        j = get_json(key, "fnlttMultiAcnt.json", {"corp_code": ",".join(corp_list[i:i + 100]), "bsns_year": str(year), "reprt_code": reprt}, http)
         time.sleep(pause)
-        if j.get("status") == "013":      # 데이터 없음
-            continue
-        if j.get("status") != "000":
-            raise RuntimeError(f"DART {j.get('status')} {j.get('message')}")
         for r in j.get("list", []):
-            cc, nm, fs = r.get("corp_code"), (r.get("account_nm") or "").replace(" ", ""), r.get("fs_div")
-            kind = "op" if nm.startswith("영업이익") else "rev" if ("매출액" in nm or nm in ("영업수익", "수익(매출액)")) else None
+            cc, kind, fs = r.get("corp_code"), account_kind(r.get("account_nm")), r.get("fs_div")
             v = _num(r.get("thstrm_amount"))
             if not kind or v is None:
                 continue
