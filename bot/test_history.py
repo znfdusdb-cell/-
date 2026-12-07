@@ -210,6 +210,32 @@ class T(unittest.TestCase):
             self.assertIn(t, s)
         self.assertEqual([r["code"] for r in H.read_csv(self.bt / "dart_unmapped.csv")], ["999990"])
 
+    def _calls_with_clock(self, env):
+        """DART 호출 1건마다 가짜 시계가 7000초 간다. 네트워크·키 없음."""
+        clock, inner = mock.Mock(), FakeDart()
+        clock.now = 0.0
+        clock.time = lambda: clock.now
+
+        def http(url):
+            clock.now += 7000
+            return inner(url)
+        with mock.patch.object(H, "time", clock), mock.patch.dict(os.environ, env):
+            if "SWINGBOT_HIST_RUN_SECONDS" not in env:
+                os.environ.pop("SWINGBOT_HIST_RUN_SECONDS", None)
+            with self.assertRaises(H.Stop):
+                H.collect_dart(self.con, KEY, FakeKis(), self.bt, TODAY, http)
+        return len(inner.urls)
+
+    def test_run_seconds_default_5h(self):
+        self.assertEqual(H.RUN_SECONDS, 18000)
+        self.assertEqual(self._calls_with_clock({}), 3)            # 0·7000·14000초에 부르고 21000초에서 멈춤
+
+    def test_run_seconds_env_override(self):
+        self.assertEqual(self._calls_with_clock({"SWINGBOT_HIST_RUN_SECONDS": "3600"}), 1)
+        for bad in ("abc", "0", "-5"):                             # 잘못된 값은 기본값(5시간)
+            with mock.patch.dict(os.environ, {"SWINGBOT_HIST_RUN_SECONDS": bad}):
+                self.assertEqual(H.run_seconds(), 18000)
+
     def test_plan_without_universe_marks_bias(self):
         (self.bt / "universe.csv").unlink()
         stocks = [{"code": f"{i:05d}0"} for i in range(1, 1201)]
