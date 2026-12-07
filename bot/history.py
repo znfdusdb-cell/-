@@ -36,11 +36,20 @@ START = date(2015, 1, 1)
 VKOSPI, KOSPI = "0503", "0001"     # 0503 은 업종코드 파일 '00503VKOSPI' 에서 (이름이 다르면 저장 안 함)
 PAGE_DAYS = 70
 DART_DAILY_CAP = 3000              # 하루 DART 호출 상한 (기존 스캔 몫을 넉넉히 남김)
-RUN_SECONDS = 3600
+RUN_SECONDS = 18000               # 한 번 실행에 DART 를 부르는 최대 시간(5시간). 16:20 크론 뒤 약 21:30 까지
 PAUSE = 0.15
 REPRTS = ("11013", "11012", "11014", "11011")
 COLS = ["code", "corp_code", "bsns_year", "reprt_code", "period_end", "account", "value_3m", "value_cum", "fs_div", "rcept_no", "rcept_dt",
         "first_rcept_dt", "is_amended", "value_origin", "available_from", "fetched_at"]
+
+
+def run_seconds() -> int:
+    """SWINGBOT_HIST_RUN_SECONDS(양의 정수)가 있으면 그 값, 없거나 잘못되면 RUN_SECONDS."""
+    try:
+        v = int(os.environ.get("SWINGBOT_HIST_RUN_SECONDS", ""))
+    except ValueError:
+        return RUN_SECONDS
+    return v if v > 0 else RUN_SECONDS
 
 
 class Stop(Exception):
@@ -162,11 +171,11 @@ def jobs(plan: dict) -> list[tuple[str, int, str, list[str]]]:
 def collect_dart(con, key: str, kis, bt: Path, today: date, http=None) -> None:
     if get(con, "dart_done"):
         return
-    t0, ck = time.time(), f"calls:{today}"
+    t0, ck, limit = time.time(), f"calls:{today}", run_seconds()
 
     def call(fn, *a):
         n = get(con, ck) or 0
-        if n >= DART_DAILY_CAP or time.time() - t0 > RUN_SECONDS:
+        if n >= DART_DAILY_CAP or time.time() - t0 > limit:
             raise Stop(f"오늘 DART {n}건에서 멈춤 → 다음 실행에서 이어서")
         put(con, ck, n + 1)            # 실패한 호출도 한도에 들어간다고 보고 먼저 센다
         r = fn(key, *a, http)
