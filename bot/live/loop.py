@@ -1,4 +1,4 @@
-"""연습 모드 장중 루프 (팀장 지시서 2026-11-05 일감 A). 주문 함수 없음 — 주문서를 '기록'만 한다.
+"""연습 모드 장중 루프 (팀장 지시서 2026-11-05 일감 A). 기본은 주문서를 '기록'만 한다. --live 는 bot.live.real(소액 실전, 스위치 기본 꺼짐).
 
     python3 -m bot.live.loop                                   # 오늘 09:00~15:30 KST 현재가 폴링 → sb_orders_log(source='practice')
     python3 -m bot.live.loop --replay 2026-05-01..2026-10-31   # 일봉 근사 재생 → ~/.swingbot/replay_orders.jsonl → audit
@@ -228,7 +228,8 @@ def balance_of(db) -> float:
     return float((r[0].get("total_value") or r[0].get("cash") or 0)) if r else 0.0
 
 
-def run_live() -> int:
+def run_live(live: bool = False) -> int:
+    """live=True: 소액 실전(bot.live.real). 스위치·상한·계좌·잔고 중 하나라도 없으면 주문 없이 끝난다."""
     from ..config import load_env
     from ..kis import Kis, KisError
     from ..supa import Supa
@@ -241,11 +242,21 @@ def run_live() -> int:
     wl = {w["code"]: w for w in load_watchlist(db, today)}
     balance = balance_of(db)
     virtual = not balance
+    if live:
+        from . import real as R
+        on, lim, missing = R.load_limits(db)
+        why = [w for w, bad in (("sb_settings live_enabled 가 'on' 아님", not on), (f"상한 빈 칸 {missing}", missing),
+                                ("~/.swingbot/env KIS_ACCOUNT(12345678-01) 없음", "-" not in env.get("KIS_ACCOUNT", "")),
+                                ("봇 계좌 잔고 스냅샷 없음", virtual)) if bad]
+        if why:
+            print("실전 꺼짐 → 주문 없이 종료: " + "; ".join(why))
+            return 0
     if virtual:
         balance = PRACTICE_CAPITAL   # 봇 계좌 잔고 스냅샷이 없으면 연습용 가상 잔고(재생·백테스트와 같은 1억). 주문서 note.balance 에 그대로 남는다
     from . import exits as X
-    cache = json.loads(POS_FILE.read_text(encoding="utf-8")) if POS_FILE.exists() else {}
-    store = X.Store(db)
+    pos_file = HOME / "live_positions.json" if live else POS_FILE      # 실전·연습 캐시를 섞지 않는다
+    cache = json.loads(pos_file.read_text(encoding="utf-8")) if pos_file.exists() else {}
+    store = X.Store(db, account=R.ACCOUNT) if live else X.Store(db)
     try:
         positions = X.sync(cache, store.load_open())          # DB 우선
     except Exception as e:                                     # 11/27 마이그레이션(account practice) 적용 전 등
@@ -253,14 +264,20 @@ def run_live() -> int:
         positions, store = cache, None
 
     def save():
-        POS_FILE.write_text(json.dumps(positions, ensure_ascii=False), encoding="utf-8")
+        pos_file.write_text(json.dumps(positions, ensure_ascii=False), encoding="utf-8")
 
     def sink(o):
         if o.get("position_id") is None:
             o.pop("position_id", None)
         db.insert("sb_orders_log", [o])
         print("주문서", o["side"], o["code"], o["qty"], o["price"], o["rule_id"], json.loads(o["note"]).get("why") or "")
-    book = Book(positions, sink, store=store, warn=alert)
+    if live:
+        lost = db.select("sb_positions", f"select=realized_pnl&account=eq.{R.ACCOUNT}&closed_at=gte.{today}T00:00:00%2B09:00")
+        book = R.RealBook(positions, sink, kis, env["KIS_ACCOUNT"], lim, sum(max(0.0, -float(r["realized_pnl"] or 0)) for r in lost),
+                          store=store, warn=alert, today=today)
+        print(f"실전 켜짐: 상한 {lim}, 오늘 실현 손실 {book.loss_today:,.0f}원")
+    else:
+        book = Book(positions, sink, store=store, warn=alert)
     try:                                                       # C. 퇴출 승인(stage='exited') → 첫 조회가 UV-3 매도
         for code, at in X.exited_approvals(db, list(positions)).items():
             book.mark_exit(code, X.uv3_mark(at))
@@ -306,12 +323,13 @@ def run_live() -> int:
             def gate(c, p):
                 # 연습 범위는 레이더·검토 종목까지(회장 결정 11/18). 돈의 성격·종목 승인 관문(UV-1 단계, FN-1 생활비 분리)은
                 # 실제 돈이 나갈 때만 의미가 있어 연습에서 뺀다. 행동 규칙 관문(UV-5, CD-1, MF-1, EN-7)은 실전과 같다.
-                return [b for b in (db.rpc("sb_buy_blockers", {"p_code": c, "p_price": p}) or []) if not str(b).startswith(PRACTICE_SKIP)]
+                bl = db.rpc("sb_buy_blockers", {"p_code": c, "p_price": p}) or []
+                return list(bl) if live else [b for b in bl if not str(b).startswith(PRACTICE_SKIP)]   # 실전은 관문 전부
             v, why, n = entry_check(wl[code], q["price"], ref, hhmm, balance, gate)
             if v == "order":
                 book.buy(ts, code, n, wl[code].get("box_low"))
                 save()
-                done.add(code)
+                done.add(code)                  # 실전도 종목당 하루 한 번만 시도(미체결·거부여도 다시 사지 않는다)
             elif v == "skip" or why != last_why.get(code):
                 print(f"{hhmm} {code} {why} {json.dumps(n, ensure_ascii=False)}")
                 last_why[code] = why
@@ -342,10 +360,11 @@ def main(argv=None) -> int:
     ap.add_argument("--replay", help="YYYY-MM-DD..YYYY-MM-DD")
     ap.add_argument("--capital", type=float, default=1e8, help="재생 시작 잔고 (백테스트 Params.capital 과 같은 1억)")
     ap.add_argument("--all", action="store_true", help="재생: 캐시 전 종목")
+    ap.add_argument("--live", action="store_true", help="소액 실전(sb_settings live_enabled='on' + 상한 4개 + KIS_ACCOUNT 가 있어야 주문)")
     a = ap.parse_args(argv)
     if not a.replay:
         try:
-            return run_live()
+            return run_live(a.live)
         except Exception as e:
             alert(f"중단: {e}")
             raise
