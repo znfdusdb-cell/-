@@ -22,6 +22,11 @@ def main() -> int:
     except Exception as e:
         print("종가 퇴출 판정 실패:", e)
     try:
+        from .live import real
+        real.mark_close_live(Supa(env["SUPABASE_URL"], env["SUPABASE_SERVICE_KEY"]))   # 실전 보유: 손절선 종가 1일 1회 위로만 + 종가 퇴출 표시
+    except Exception as e:
+        print("실전 종가 처리 실패:", e)
+    try:
         watch.main()       # 연습 모드 장중 루프(bot.live.loop)가 내일 볼 종목
     except Exception as e:
         print("감시 목록 실패:", e)

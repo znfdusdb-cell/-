@@ -58,7 +58,7 @@ def r_multiple(entry: float, initial_stop: float, exit_price: float, qty: int) -
 
 # ---------------------------------------------------------------- DB (sb_positions account='practice')
 def _note(p: dict) -> str:
-    return json.dumps({k: p.get(k) for k in ("box_low", "be", "exit", "exit_rule")}, ensure_ascii=False)
+    return json.dumps({k: p.get(k) for k in ("box_low", "be", "exit", "exit_rule", "stop_day")}, ensure_ascii=False)
 
 
 def from_row(r: dict) -> dict:
@@ -66,16 +66,17 @@ def from_row(r: dict) -> dict:
     entry, stop = float(r["avg_price"]), float(r["stop_price"])
     init = float(r["initial_stop_price"]) if r.get("initial_stop_price") is not None else stop
     return {"id": r["id"], "entry": entry, "qty": int(r["qty"]), "stop": stop, "initial_stop": init,
-            "be": bool(n.get("be", stop >= entry)), "opened": r["opened_at"], "box_low": n.get("box_low"), "exit": n.get("exit")}
+            "be": bool(n.get("be", stop >= entry)), "opened": r["opened_at"], "box_low": n.get("box_low"), "exit": n.get("exit"),
+            "stop_day": n.get("stop_day")}
 
 
 class Store:
     """연습 포지션을 sb_positions 에 쓴다. Supa 에 update 가 없어 id 로 upsert(전체 열)."""
-    def __init__(self, db, log=print):
-        self.db, self.log = db, log
+    def __init__(self, db, log=print, account: str = ACCOUNT):   # 소액 실전은 account='kis_bot'(bot.live.real)
+        self.db, self.log, self.account = db, log, account
 
     def _row(self, code: str, p: dict, **extra) -> dict:
-        r = {"code": code, "account": ACCOUNT, "qty": p["qty"], "avg_price": p["entry"], "stop_price": p["stop"],
+        r = {"code": code, "account": self.account, "qty": p["qty"], "avg_price": p["entry"], "stop_price": p["stop"],
              "initial_stop_price": p["initial_stop"], "state": "tranche1", "entry_rule_id": "EN-1", "opened_at": p["opened"],
              "note": _note(p)}
         if p.get("id"):
@@ -85,7 +86,7 @@ class Store:
 
     def open(self, code: str, p: dict) -> None:
         self.db.insert("sb_positions", [self._row(code, p)])
-        got = self.db.select("sb_positions", f"select=id&code=eq.{code}&account=eq.{ACCOUNT}&closed_at=is.null&order=id.desc&limit=1")
+        got = self.db.select("sb_positions", f"select=id&code=eq.{code}&account=eq.{self.account}&closed_at=is.null&order=id.desc&limit=1")
         p["id"] = got[0]["id"] if got else None
 
     def update(self, code: str, p: dict) -> None:
@@ -100,7 +101,7 @@ class Store:
                                                        realized_pnl=pnl, r_multiple=r)], "id")
 
     def load_open(self) -> dict:
-        rows = self.db.select("sb_positions", f"select=*&account=eq.{ACCOUNT}&closed_at=is.null&order=id")
+        rows = self.db.select("sb_positions", f"select=*&account=eq.{self.account}&closed_at=is.null&order=id")
         return {r["code"]: from_row(r) for r in rows}
 
 
