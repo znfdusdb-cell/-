@@ -12,6 +12,9 @@
   EX-5 bot.daily 가 종가로 표시한 '다음 장 시작 매도'(20일선 아래 종가 3일 연속·박스 하단 종가 이탈) → 09:00 이후 첫 조회가 매도
   UV-3 sb_stocks.stage='exited'(퇴출 승인) 종목의 연습 보유 → 첫 조회가 매도. 우선순위 EX-1 > EX-5·UV-3 > EX-3 (bot.live.exits)
 연습 보유는 sb_positions(account='practice')에 기록, practice_positions.json 은 캐시. 2R 절반 익절은 연습에 넣지 않는다(지시서 11/27 D).
+CD-1(연습): DB 관문 sb_buy_blockers 의 CD-1 은 kis_bot 손실만 본다 → 연습 매도가 매수가보다 낮게 끝난 날(KST)은
+  루프가 스스로 그날 신규 연습 매수를 막는다(11/25·12/9 손절 당일 매수 고장 수정). 재시작해도 오늘 연습 매도 주문서로 되살린다.
+본전 손절(EX-3 로 손절선을 매수가로 올린 뒤 EX-1)은 rule_text 를 '본전 손절'로 따로 적는다(-6% 고장으로 읽히지 않게).
 웹소켓(H0STCNT0)은 표준 라이브러리에 없어 쓰지 않는다. 폴링만, 호출 간격은 kis.MIN_INTERVAL(초당 약 12건).
 """
 from __future__ import annotations
@@ -44,6 +47,7 @@ ALERT_FILE = HOME / "live.alert"
 REPLAY_FILE = HOME / "replay_orders.jsonl"
 RULE_TEXT = {"EN-1": "피봇 장중 돌파 + 거래량", "EX-1": "손절 -6% 장중 발동",
              "EX-5": "종가 퇴출 다음 장 시작 매도", "UV-3": "퇴출 승인 → 봇 매도"}
+BE_STOP_TEXT = "본전 손절 (+3R 뒤 손절선=매수가)"
 
 
 def size(balance: float, price: float) -> int:
@@ -99,6 +103,7 @@ class Book:
     def __init__(self, positions: dict, sink, events=None, store=None, warn=print):
         self.pos, self.sink, self.events = positions, sink, events if events is not None else []
         self.store, self.warn = store, warn
+        self.loss_days: set[str] = set()   # CD-1(연습): 매도가 < 매수가로 끝난 날(ts 앞 10자리, KST)
 
     def _db(self, fn, *a):
         if self.store:
@@ -118,7 +123,11 @@ class Book:
     def sell(self, ts, code, rule, n) -> str:
         p = self.pos.pop(code)
         o = order_row(ts, code, "sell", rule, n, p["qty"])
+        if rule == "EX-1" and p.get("be"):
+            o["rule_text"] = BE_STOP_TEXT
         o["position_id"] = p.get("id")
+        if n["price"] < p["entry"]:
+            self.loss_days.add(ts[:10])
         self.sink(o)
         self._db("close", code, p, rule, n["price"], ts)
         return rule
@@ -223,6 +232,18 @@ def load_watchlist(db, today: date) -> list[dict]:
     return [r for r in rows if r["as_of"] == rows[0]["as_of"] and r["pivot"]] if rows else []
 
 
+def practice_loss_days(db, today: date) -> set[str]:
+    """오늘(KST) 연습 매도 주문서 중 매도가 < 매수가(note.entry)인 것이 있으면 {오늘}. 루프 재시작 때 CD-1(연습) 되살리기."""
+    rows = db.select("sb_orders_log", f"select=ts,price,note&source=eq.practice&side=eq.sell&ts=gte.{today}T00:00:00%2B09:00")
+    for r in rows or []:
+        try:
+            if float(r["price"]) < float(json.loads(r.get("note") or "{}")["entry"]):
+                return {str(today)}
+        except (KeyError, TypeError, ValueError):
+            continue
+    return set()
+
+
 def balance_of(db) -> float:
     r = db.select("sb_balance_snapshots", "select=total_value,cash&account=eq.kis_bot&code=is.null&order=as_of.desc&limit=1")
     return float((r[0].get("total_value") or r[0].get("cash") or 0)) if r else 0.0
@@ -261,6 +282,10 @@ def run_live() -> int:
         db.insert("sb_orders_log", [o])
         print("주문서", o["side"], o["code"], o["qty"], o["price"], o["rule_id"], json.loads(o["note"]).get("why") or "")
     book = Book(positions, sink, store=store, warn=alert)
+    try:
+        book.loss_days |= practice_loss_days(db, today)
+    except Exception as e:
+        alert(f"오늘 연습 손실 매도 읽기 실패(CD-1 연습은 이번 실행 매도분만 봄): {e}")
     try:                                                       # C. 퇴출 승인(stage='exited') → 첫 조회가 UV-3 매도
         for code, at in X.exited_approvals(db, list(positions)).items():
             book.mark_exit(code, X.uv3_mark(at))
@@ -306,7 +331,8 @@ def run_live() -> int:
             def gate(c, p):
                 # 연습 범위는 레이더·검토 종목까지(회장 결정 11/18). 돈의 성격·종목 승인 관문(UV-1 단계, FN-1 생활비 분리)은
                 # 실제 돈이 나갈 때만 의미가 있어 연습에서 뺀다. 행동 규칙 관문(UV-5, CD-1, MF-1, EN-7)은 실전과 같다.
-                return [b for b in (db.rpc("sb_buy_blockers", {"p_code": c, "p_price": p}) or []) if not str(b).startswith(PRACTICE_SKIP)]
+                own = [f"CD-1(연습): 오늘 연습 손실 확정 ({ts[:10]})"] if ts[:10] in book.loss_days else []
+                return own + [b for b in (db.rpc("sb_buy_blockers", {"p_code": c, "p_price": p}) or []) if not str(b).startswith(PRACTICE_SKIP)]
             v, why, n = entry_check(wl[code], q["price"], ref, hhmm, balance, gate)
             if v == "order":
                 book.buy(ts, code, n, wl[code].get("box_low"))

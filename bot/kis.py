@@ -1,6 +1,9 @@
 """한국투자증권 Open API — 시세 조회 전용. 주문 함수는 이 파일에 없다(연습 모드 전까지 만들지 않는다).
 
 - 접근 토큰: 24시간 유효, 발급은 1분 1회 제한 → 파일 캐시(600 권한), 만료 1시간 전 재발급
+  만료 시각은 한투가 한국시간으로 준다 → 비교도 한국시간(서버 시계가 UTC여도). 장중 루프처럼 오래 도는
+  프로세스도 부를 때마다 만료를 다시 보고, 한투가 '만료(EGW00123)·무효(EGW00121)'라고 하면 한 번 새로 받아 다시 묻는다
+  (12/15 연습 루프가 만료 토큰으로 하루 종일 조회 실패한 고장 수정)
 - 일봉: inquire-daily-itemchartprice (FHKST03010100), 1회 최대 100건, 수정주가(FID_ORG_ADJ_PRC=0)
 - 페이징: 받은 봉 중 가장 오래된 날 하루 전을 다음 종료일로. 빈 응답이면 멈춘다(무한 루프 방지)
 - 유량: 실전 초당 20건 → 여유 있게 초당 약 12건
@@ -11,13 +14,21 @@ import json
 import time
 import urllib.parse
 import urllib.request
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from .config import HOME
 
 REAL = "https://openapi.koreainvestment.com:9443"
 TOKEN_FILE = HOME / "kis_token.json"
 MIN_INTERVAL = 0.085
+KST = timezone(timedelta(hours=9))
+TOKEN_MARGIN = timedelta(hours=1)
+TOKEN_DEAD = ("EGW00123", "EGW00121")  # 기간이 만료된 token / 유효하지 않은 token
+
+
+def _now_kst() -> datetime:
+    """한국시간 지금(시간대 없는 값). 한투 만료 시각 문자열과 같은 기준."""
+    return datetime.now(KST).replace(tzinfo=None)
 
 
 class KisError(RuntimeError):
@@ -30,29 +41,36 @@ class Kis:
         self._http = http or _http_json
         self._last = 0.0
         self._token = None
+        self._exp = None   # 한국시간 만료 시각
+        self._issued_at = 0.0  # 마지막 발급 시도(발급은 1분 1회 제한 → 실패해도 61초 안엔 다시 안 부른다)
 
     # ---------- 토큰 ----------
-    def token(self) -> str:
-        if self._token:
+    def token(self, force: bool = False) -> str:
+        if self._token and not force and (self._exp is None or self._exp - TOKEN_MARGIN > _now_kst()):  # _exp 없음 = 밖에서 넣은 토큰
             return self._token
-        if TOKEN_FILE.exists():
+        self._token = self._exp = None
+        if TOKEN_FILE.exists() and not force:
             try:
                 c = json.loads(TOKEN_FILE.read_text())
-                if c.get("app_key_tail") == self.key[-6:] and datetime.fromisoformat(c["expires"]) - timedelta(hours=1) > datetime.now():
-                    self._token = c["token"]
+                exp = datetime.fromisoformat(c["expires"]).replace(tzinfo=None)
+                if c.get("app_key_tail") == self.key[-6:] and exp - TOKEN_MARGIN > _now_kst():
+                    self._token, self._exp = c["token"], exp
                     return self._token
             except Exception:
                 pass
+        if time.time() - self._issued_at < 61:
+            raise KisError("토큰 발급 대기 중 (1분 1회 제한)")
+        self._issued_at = time.time()
         res = self._http("POST", self.base + "/oauth2/tokenP", {"content-type": "application/json"},
                          {"grant_type": "client_credentials", "appkey": self.key, "appsecret": self.secret})
         tok = res.get("access_token")
         if not tok:
             raise KisError(f"토큰 발급 실패: {res.get('error_description') or res.get('msg1') or res}")
-        exp = res.get("access_token_token_expired") or (datetime.now() + timedelta(seconds=int(res.get("expires_in", 86400)))).strftime("%Y-%m-%d %H:%M:%S")
+        exp = res.get("access_token_token_expired") or (_now_kst() + timedelta(seconds=int(res.get("expires_in", 86400)))).strftime("%Y-%m-%d %H:%M:%S")
         HOME.mkdir(parents=True, exist_ok=True)
         TOKEN_FILE.write_text(json.dumps({"token": tok, "expires": exp.replace(" ", "T"), "app_key_tail": self.key[-6:]}))
         TOKEN_FILE.chmod(0o600)
-        self._token = tok
+        self._token, self._exp = tok, datetime.fromisoformat(exp.replace(" ", "T"))
         return tok
 
     def _get(self, path: str, tr_id: str, params: dict) -> dict:
@@ -61,11 +79,16 @@ class Kis:
             time.sleep(wait)
         headers = {"content-type": "application/json; charset=utf-8", "authorization": f"Bearer {self.token()}",
                    "appkey": self.key, "appsecret": self.secret, "tr_id": tr_id, "custtype": "P"}
+        renewed = False
         for attempt in range(4):
             self._last = time.time()
             res = self._http("GET", self.base + path + "?" + urllib.parse.urlencode(params), headers, None)
             if res.get("rt_cd") == "0":
                 return res
+            if res.get("msg_cd") in TOKEN_DEAD and not renewed:  # 만료·무효 토큰 → 캐시 버리고 한 번만 새로 받아 다시
+                renewed = True
+                headers["authorization"] = f"Bearer {self.token(force=True)}"
+                continue
             if res.get("msg_cd") == "EGW00201" and attempt < 3:  # 초당 거래건수 초과 → 잠깐 쉬고 다시
                 time.sleep(1.0 + attempt)
                 continue
