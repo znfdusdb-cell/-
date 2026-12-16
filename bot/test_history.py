@@ -82,9 +82,9 @@ class T(unittest.TestCase):
         self.bt = Path(tempfile.mkdtemp()) / "bt"
         self.con = H.open_db(self.bt)
         self.addCleanup(self.con.close)
-        p = mock.patch.object(H, "PAUSE", 0)
-        p.start()
-        self.addCleanup(p.stop)
+        for p in (mock.patch.object(H, "PAUSE", 0), mock.patch.object(H, "RETRY_WAITS", (0, 0, 0))):   # 재시도 대기도 0초
+            p.start()
+            self.addCleanup(p.stop)
         (self.bt / "universe.csv").write_text("code,name,market,delisted\n005930,a,KOSPI,\n999990,b,KOSPI,2016-01-04\n", encoding="utf-8")
 
     def status(self):
@@ -244,6 +244,87 @@ class T(unittest.TestCase):
         self.assertEqual(p["corps"], {"000010": "A", "777770": "B"})
         self.assertIn("생존편향 있음", p["note"])
         self.assertEqual(len(p["unmapped"]), 1199)
+
+    # ---------- 응답 깨짐 → 재시도 → 건너뛰고 계속 (12/16 'Unterminated string' 실측) ----------
+    def _broken(self, bad, how="cut"):
+        """bad(쿼리) 가 참인 호출만 망가뜨린다. cut=중간에 잘린 JSON, net=연결 끊김, limit=DART 020."""
+        inner, hits = FakeDart(), []
+
+        def http(url):
+            q = dict(urllib.parse.parse_qsl(url.split("?")[1])) if "?" in url else {}
+            if bad(q, len(hits)):
+                hits.append(url)
+                if how == "net":
+                    raise ConnectionResetError("원격 호스트가 연결을 끊음 " + url)
+                if how == "limit":
+                    return json.dumps({"status": "020", "message": "요청 제한을 초과하였습니다."}).encode()
+                return inner(url)[:-7]                                  # 끝이 잘린 응답 → JSONDecodeError
+            return inner(url)
+        return http, inner, hits
+
+    def run_quiet(self, http, day=TODAY):
+        s = io.StringIO()
+        with contextlib.redirect_stdout(s):
+            try:
+                H.collect_dart(self.con, KEY, FakeKis(), self.bt, day, http)
+                return s.getvalue(), None
+            except H.Stop as e:
+                return s.getvalue(), str(e)
+
+    def test_cut_json_retry_then_ok(self):
+        http, inner, hits = self._broken(lambda q, n: q.get("bsns_year") == "2015" and q.get("reprt_code") == "11012" and n < 2)
+        with mock.patch.object(H, "RETRY_WAITS", (0, 0, 0)):
+            out, stop = self.run_quiet(http)
+        self.assertIsNone(stop)                                        # 두 번 깨지고 세 번째에 받음 → 끝까지 감
+        self.assertEqual(len(hits), 2)
+        self.assertIn("다시 1/3", out)
+        self.assertIn(("2015", "11012", "op", "reported"), self.rows(inner))
+        s = H.get(self.con, f"dartstat:{TODAY}")
+        self.assertEqual((s["retries"], s["skipped"], s["errors"], s["calls"], s["ok"]), (2, 0, {"JSONDecodeError": 2}, 12, 10))
+        self.assertEqual(H.get(self.con, f"calls:{TODAY}"), 12)        # 재시도도 하루 상한에 들어간다
+
+    def test_cut_json_skip_continue_and_resume(self):
+        always = lambda q, n: q.get("bsns_year") == "2015" and q.get("reprt_code") == "11013"  # noqa: E731
+        http, inner, hits = self._broken(always)
+        sleeps = []
+        with mock.patch.object(H, "RETRY_WAITS", (1, 2, 3)), mock.patch.object(H.time, "sleep", sleeps.append):
+            out, stop = self.run_quiet(http)
+        self.assertEqual(len(hits), 4)                                 # 처음 1번 + 다시 3번
+        self.assertEqual([x for x in sleeps if x], [1, 2, 3])
+        self.assertIn("건너뛴 작업 1개(acnt:2015:11013:0)", stop)       # 실행 전체는 안 끝나고
+        done = {r[0] for r in self.con.execute("select job from done")}
+        self.assertNotIn("acnt:2015:11013:0", done)
+        self.assertIn("acnt:2016:11012:0", done)                       # 뒤 작업과 공시목록까지 계속 받음
+        self.assertIn("list:C1", done)
+        self.assertFalse((self.bt / "dart_fin.csv").exists())          # 빠진 게 있으면 표를 만들지 않는다
+        self.assertEqual(H.get(self.con, f"dartstat:{TODAY}")["skipped"], 1)
+        n = len(inner.urls)
+        out, stop = self.run_quiet(inner, TODAY + timedelta(days=1))   # 다음 실행: 건너뛴 것만 다시 집는다
+        self.assertIsNone(stop)
+        self.assertEqual(len(inner.urls) - n, 1)
+        self.assertIn("2015-05-18", {r["available_from"] for r in H.read_csv(self.bt / "dart_fin.csv")})
+        st = self.status()
+        self.assertIn("재시도 3, 건너뜀 1, 오류 {'JSONDecodeError': 4}", st)
+        self.assertIn("재시도 0, 건너뜀 0", st)
+        self.assertNotIn(KEY, out + st)
+
+    def test_network_drop_retry_key_masked(self):
+        http, _, hits = self._broken(lambda q, n: q.get("page_no") == "1" and n < 4, how="net")
+        with mock.patch.object(H, "RETRY_WAITS", (0, 0, 0)):
+            out, stop = self.run_quiet(http)
+        self.assertEqual(len(hits), 4)                                 # 목록 1쪽이 4번 다 끊김 → 그 회사 목록만 건너뜀
+        self.assertIn("list:C1", stop)
+        self.assertEqual(H.get(self.con, f"dartstat:{TODAY}")["errors"], {"ConnectionResetError": 4})
+        self.assertNotIn(KEY, out + stop)
+        self.assertEqual(self.con.execute("select count(*) from filings").fetchone()[0], 0)   # 반쪽 목록은 저장하지 않는다
+
+    def test_dart_status_error_not_retried(self):
+        http, _, hits = self._broken(lambda q, n: q.get("reprt_code") == "11013", how="limit")
+        with mock.patch.object(H, "RETRY_WAITS", (0, 0, 0)), self.assertRaises(RuntimeError) as e:
+            self.run_quiet(http)
+        self.assertEqual(len(hits), 1)                                 # DART 가 준 한도 오류는 다시 부르지 않는다
+        self.assertIn("020", str(e.exception))
+        self.assertEqual(H.get(self.con, f"dartstat:{TODAY}")["errors"], {"status020": 1})
 
     # ---------- 실패·키 ----------
     def test_key_never_printed(self):

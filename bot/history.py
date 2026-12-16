@@ -22,6 +22,7 @@ import re
 import sqlite3
 import sys
 import time
+import zipfile
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
@@ -38,6 +39,7 @@ PAGE_DAYS = 70
 DART_DAILY_CAP = 3000              # 하루 DART 호출 상한 (기존 스캔 몫을 넉넉히 남김)
 RUN_SECONDS = 18000               # 한 번 실행에 DART 를 부르는 최대 시간(5시간). 16:20 크론 뒤 약 21:30 까지
 PAUSE = 0.15
+RETRY_WAITS = (3, 10, 30)          # 잘린 JSON·연결 끊김·시간 초과면 이만큼 쉬고 다시(최대 3번). 그래도 안 되면 그 작업만 건너뜀
 REPRTS = ("11013", "11012", "11014", "11011")
 COLS = ["code", "corp_code", "bsns_year", "reprt_code", "period_end", "account", "value_3m", "value_cum", "fs_div", "rcept_no", "rcept_dt",
         "first_rcept_dt", "is_amended", "value_origin", "available_from", "fetched_at"]
@@ -54,6 +56,19 @@ def run_seconds() -> int:
 
 class Stop(Exception):
     """오늘 몫을 다 씀 → 내일 이어서."""
+
+
+class Skip(Exception):
+    """한 호출이 다시 시도해도 깨짐 → 그 작업만 건너뛰고(완료 표시 안 함) 다음 실행에서 다시 집는다."""
+
+
+def stat_line(s: dict | None) -> str:
+    """하루 DART 호출 기록 한 줄(키·주소 없음)."""
+    if not s:
+        return "기록 없음"
+    ok = s.get("ok", 0)
+    return (f"호출 {s.get('calls', 0)}건(성공 {ok}), 평균 {s.get('ms', 0) / ok / 1000 if ok else 0:.2f}초·최대 {s.get('max_ms', 0) / 1000:.2f}초, "
+            f"재시도 {s.get('retries', 0)}, 건너뜀 {s.get('skipped', 0)}" + (f", 오류 {s['errors']}" if s.get("errors") else ""))
 
 
 # ---------- 저장 ----------
@@ -171,27 +186,68 @@ def jobs(plan: dict) -> list[tuple[str, int, str, list[str]]]:
 def collect_dart(con, key: str, kis, bt: Path, today: date, http=None) -> None:
     if get(con, "dart_done"):
         return
-    t0, ck, limit = time.time(), f"calls:{today}", run_seconds()
+    t0, ck, sk, limit = time.time(), f"calls:{today}", f"dartstat:{today}", run_seconds()
+    net = {"err": ""}
+
+    def raw(url):                      # 주고받기 자체가 깨졌는지 표시(DART 가 준 status 오류와 구분). 주소엔 키가 있어 남기지 않는다
+        try:
+            return (http or dart._get)(url)
+        except Exception as e:
+            net["err"] = type(e).__name__
+            raise
+
+    def note(ms: int, err: str = "", retry: bool = False, skip: bool = False) -> None:
+        s = get(con, sk) or {}
+        s["calls"] = s.get("calls", 0) + 1
+        if not err:
+            s["ok"], s["ms"], s["max_ms"] = s.get("ok", 0) + 1, s.get("ms", 0) + ms, max(s.get("max_ms", 0), ms)
+        else:
+            s.setdefault("errors", {})[err] = s.get("errors", {}).get(err, 0) + 1
+        s["retries"], s["skipped"] = s.get("retries", 0) + retry, s.get("skipped", 0) + skip
+        put(con, sk, s)
 
     def call(fn, *a):
-        n = get(con, ck) or 0
-        if n >= DART_DAILY_CAP or time.time() - t0 > limit:
-            raise Stop(f"오늘 DART {n}건에서 멈춤 → 다음 실행에서 이어서")
-        put(con, ck, n + 1)            # 실패한 호출도 한도에 들어간다고 보고 먼저 센다
-        r = fn(key, *a, http)
-        time.sleep(PAUSE)
-        return r
+        for i in range(len(RETRY_WAITS) + 1):
+            n = get(con, ck) or 0
+            if n >= DART_DAILY_CAP or time.time() - t0 > limit:
+                raise Stop(f"오늘 DART {n}건에서 멈춤 → 다음 실행에서 이어서")
+            put(con, ck, n + 1)        # 실패한 호출도 한도에 들어간다고 보고 먼저 센다
+            net["err"], c0 = "", time.time()
+            try:
+                r = fn(key, *a, raw)
+            except Exception as e:     # JSONDecodeError·UnicodeDecodeError(=ValueError), 잘린 zip, 연결 끊김·시간 초과(raw 표시)
+                broken = net["err"] or (type(e).__name__ if isinstance(e, (ValueError, EOFError, zipfile.BadZipFile)) else "")
+                if not broken:         # DART 가 준 오류(한도 020 등)는 다시 불러도 같다 → 기록만 하고 그대로 올린다
+                    m = re.match(r"DART (\d{3}) ", str(e))
+                    note(0, "status" + m.group(1) if m else type(e).__name__)
+                    raise
+                last = i == len(RETRY_WAITS)
+                note(round((time.time() - c0) * 1000), broken, retry=not last, skip=last)
+                msg = dart.mask(f"{type(e).__name__}: {e}", key)[:200]
+                if last:
+                    raise Skip(f"DART {a[0] if a else fn.__name__} {len(RETRY_WAITS)}번 다시 해도 실패 → 이 작업 건너뜀: {msg}") from None
+                print(f"DART 응답 깨짐({broken}) → {RETRY_WAITS[i]}초 뒤 다시 {i + 1}/{len(RETRY_WAITS)}: {msg}")
+                time.sleep(RETRY_WAITS[i])
+                continue
+            note(round((time.time() - c0) * 1000))
+            time.sleep(PAUSE)
+            return r
 
     plan = get(con, "plan")
     if not plan:
         plan = make_plan(bt, call(dart.corp_codes), today, http)
         put(con, "plan", plan)
         write_csv(bt / "dart_unmapped.csv", ["code"], [{"code": c} for c in plan["unmapped"]])
-    done = {r[0] for r in con.execute("select job from done")}
+    done, skipped = {r[0] for r in con.execute("select job from done")}, []
     for job, y, rp, corps in jobs(plan):
         if job in done:
             continue
-        j = call(dart.get_json, "fnlttMultiAcnt.json", {"corp_code": ",".join(corps), "bsns_year": str(y), "reprt_code": rp})
+        try:
+            j = call(dart.get_json, "fnlttMultiAcnt.json", {"corp_code": ",".join(corps), "bsns_year": str(y), "reprt_code": rp})
+        except Skip as e:              # 완료 표시를 안 하니 다음 실행이 다시 집는다
+            print(job, e)
+            skipped.append(job)
+            continue
         at, rows = now(), []
         for r in j.get("list") or []:
             kind, v = dart.account_kind(r.get("account_nm")), [dart._num(r.get(k)) for k in ("thstrm_amount", "thstrm_add_amount", "frmtrm_amount", "frmtrm_add_amount")]
@@ -205,14 +261,22 @@ def collect_dart(con, key: str, kis, bt: Path, today: date, http=None) -> None:
         if f"list:{corp}" in done:
             continue
         rows, page, pages = [], 1, 1
-        while page <= pages:
-            j = call(dart.get_json, "list.json", {"corp_code": corp, "bgn_de": START.strftime("%Y%m%d"), "end_de": today.strftime("%Y%m%d"),
-                                                  "last_reprt_at": "N", "pblntf_ty": "A", "page_no": str(page), "page_count": "100"})
-            rows += [(corp, r["rcept_no"], r["rcept_dt"], r.get("report_nm") or "") for r in j.get("list") or []]
-            page, pages = page + 1, int(j.get("total_page") or 1)
+        try:
+            while page <= pages:
+                j = call(dart.get_json, "list.json", {"corp_code": corp, "bgn_de": START.strftime("%Y%m%d"), "end_de": today.strftime("%Y%m%d"),
+                                                      "last_reprt_at": "N", "pblntf_ty": "A", "page_no": str(page), "page_count": "100"})
+                rows += [(corp, r["rcept_no"], r["rcept_dt"], r.get("report_nm") or "") for r in j.get("list") or []]
+                page, pages = page + 1, int(j.get("total_page") or 1)
+        except Skip as e:              # 쪽 하나라도 빠지면 그 회사는 저장하지 않고 다음 실행에서 처음부터
+            print(f"list:{corp}", e)
+            skipped.append(f"list:{corp}")
+            continue
         with con:
             con.executemany("insert or replace into filings values (?,?,?,?)", rows)
             con.execute("insert into done values (?)", (f"list:{corp}",))
+    if skipped:
+        raise Stop(f"이번 실행에서 건너뛴 작업 {len(skipped)}개({', '.join(skipped[:5])}{' …' if len(skipped) > 5 else ''}) "
+                   "→ 다음 실행에서 다시, dart_fin.csv 는 다 받은 뒤에 만든다")
     out, info = build(con, plan, trading_days(con, kis, today))
     if not out:
         raise RuntimeError("DART 결과 0줄 → 파일 안 만듦")
@@ -319,6 +383,8 @@ def status(bt: Path = BT) -> None:
         print(f"DART 대상: {plan['note']} / 고유번호 못 찾음 {len(plan['unmapped'])}종목(dart_unmapped.csv)")
         print(f"DART 진행: 실적 묶음 {n_job}/{len(jobs(plan))}, 공시목록 {n_list}/{n_corp}사(지금까지 값이 나온 회사), "
               f"최근 호출 {calls[0][6:] + ' ' + calls[1] + '건' if calls else '없음'}{', 완료' if get(con, 'dart_done') else ''}")
+        for k, v in con.execute("select k, v from meta where k like 'dartstat:%' order by k desc limit 3").fetchall()[::-1]:
+            print(f"DART 응답 {k[9:]}: {stat_line(json.loads(v))}")      # 줄어드는 원인(응답 지연 / DART 쪽 제한) 가리기용
     finally:
         con.close()
     fin = read_csv(bt / "dart_fin.csv")
