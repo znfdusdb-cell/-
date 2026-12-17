@@ -162,7 +162,9 @@ def simulate(pn, f, sigs: pd.DataFrame, ms: pd.DataFrame, p: Params, start, end=
     sigs = sigs[sigs["vr"] >= p.K] if len(sigs) else sigs
     if p.entry_mode == "next_open" and "close_break" in sigs.columns and len(sigs):
         sigs = sigs[sigs["close_break"].astype(bool)]
-    by_t = {t: g.sort_values("rs", ascending=False) for t, g in sigs.groupby("t")} if len(sigs) else {}
+    # 날짜별 후보를 (종목, 피봇) 묶음으로 한 번만 만들어 둔다 — 순서는 예전과 같다(RS 높은 순)
+    by_t = {t: [(int(a), float(b)) for a, b in zip(g2["j"].to_numpy(), g2["pivot"].to_numpy())]
+            for t, g in sigs.groupby("t") for g2 in (g.sort_values("rs", ascending=False),)} if len(sigs) else {}
     t0 = days.searchsorted(pd.Timestamp(start))
     t1 = len(days) if end is None else days.searchsorted(pd.Timestamp(end), "right")
     cash, pos, res, eq, ex = p.capital, {}, Result(), [], []
@@ -227,8 +229,7 @@ def simulate(pn, f, sigs: pd.DataFrame, ms: pd.DataFrame, p: Params, start, end=
         prev_eq = eq[-1] if eq else p.capital
         # ---- 진입 ----
         if p.entry_mode == "next_open":
-            for s_ in pending:
-                j, pv = int(s_.j), s_.pivot
+            for j, pv in pending:
                 why = blocked(j, d, pv, False)
                 if why:
                     res.unfilled[why] += 1
@@ -241,8 +242,7 @@ def simulate(pn, f, sigs: pd.DataFrame, ms: pd.DataFrame, p: Params, start, end=
             elif state[d - 1] == "wait":
                 res.unfilled["관망"] += len(g)
             else:
-                for s_ in g.itertuples():
-                    j, pv = int(s_.j), s_.pivot
+                for j, pv in g:
                     why = blocked(j, d, pv, True)
                     if why:
                         res.unfilled[why] += 1
@@ -278,7 +278,7 @@ def simulate(pn, f, sigs: pd.DataFrame, ms: pd.DataFrame, p: Params, start, end=
             elif state[d - 1] == "wait":
                 res.unfilled["관망"] += len(g)
             else:
-                pending = list(g.itertuples())
+                pending = list(g)
         stopped_prev = stopped
         val = sum(q["sh"] * last_close[j] for j, q in pos.items())
         eq.append(cash + val)
