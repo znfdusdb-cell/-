@@ -189,3 +189,98 @@ def test_run_market_us_dummy(tmp_path, monkeypatch):
     txt = (tmp_path / "out" / "report_US_dummy.txt").read_text(encoding="utf-8")
     assert "[시장] US 통화 USD" in txt and "생존편향 있음" in txt and txt.count("→ WAIT") + txt.count("→ PASS") == 7
 
+
+
+# ---- v4: DART 포인트인타임 실적 거름 (가짜 자료) ----
+from bot.backtest import run_v4  # noqa: E402
+from bot.backtest.fundamentals import Fundamentals  # noqa: E402
+
+
+def frow(pe, acct, v3, af, fs="CFS", origin="reported", code="000010", cum=None):
+    return {"code": code, "period_end": pe, "account": acct, "value_3m": "" if v3 is None else str(v3), "value_cum": "" if cum is None else str(cum),
+            "fs_div": fs, "available_from": af, "value_origin": origin, "rcept_no": "r"}
+
+
+def quarters(op_now=130, op_prev_q=130, fs_now="CFS", prior_op=100, extra=()):
+    """2023-06 / 2023-03 분기와 전년 같은 분기. 2023-06 값은 2023-08-15부터 보임."""
+    return Fundamentals([
+        frow("2022-03-31", "op", 100, "2022-05-16"), frow("2022-03-31", "rev", 100, "2022-05-16"),
+        frow("2022-06-30", "op", prior_op, "2022-08-16"), frow("2022-06-30", "rev", 100, "2022-08-16"),
+        frow("2023-03-31", "op", op_prev_q, "2023-05-16"), frow("2023-03-31", "rev", 110, "2023-05-16"),
+        frow("2023-06-30", "op", op_now, "2023-08-15", fs=fs_now), frow("2023-06-30", "rev", 110, "2023-08-15", fs=fs_now), *extra])
+
+
+def test_v4_visible_only_from_available_from():
+    fd = quarters()
+    assert fd.judge("000010", "2023-08-15", "E1")["fin_period_end"] == "2023-06-30"
+    r = fd.judge("000010", "2023-08-14", "E1")                # 전날엔 2023-06 분기가 안 보임 → 2023-03 분기로 판정
+    assert r["fin_period_end"] == "2023-03-31" and r["ok"] and abs(r["op_yoy"] - 0.30) < 1e-9
+
+
+def test_v4_amendment_switches_on_amend_date():
+    fd = quarters(op_now=110, extra=(frow("2023-06-30", "op", 140, "2023-09-20"),))   # 최초 +10%(탈락) → 정정 +40%
+    assert fd.judge("000010", "2023-09-19", "E1")["reason"] == "below"
+    r = fd.judge("000010", "2023-09-20", "E1")
+    assert r["ok"] and abs(r["op_yoy"] - 0.40) < 1e-9 and r["fin_available_from"] == "2023-09-20"
+
+
+def test_v4_fs_div_mismatch_and_prior_le0():
+    assert quarters(fs_now="OFS").judge("000010", "2023-09-01", "E1")["reason"] == "fs_div_mismatch"
+    r = quarters(prior_op=-5).judge("000010", "2023-09-01", "E1")
+    assert r["reason"] == "prior_le0" and not r["ok"]             # 흑자전환은 통과 아님
+    assert quarters(prior_op=0).judge("000010", "2023-09-01", "E1")["reason"] == "prior_le0"
+
+
+def test_v4_derived_q4_and_missing_q4():
+    base = [frow("2021-12-31", "op", 100, "2022-03-20", origin="derived_q4"), frow("2021-12-31", "rev", 100, "2022-03-20", origin="derived_q4"),
+            frow("2022-12-31", "op", None, "2023-03-20", cum=999), frow("2022-12-31", "rev", None, "2023-03-20", cum=999)]
+    fd = Fundamentals(base + [frow("2022-12-31", "op", 150, "2023-03-20", origin="derived_q4"), frow("2022-12-31", "rev", 120, "2023-03-20", origin="derived_q4")])
+    r = fd.judge("000010", "2023-04-01", "E1")
+    assert r["ok"] and abs(r["op_yoy"] - 0.5) < 1e-9
+    r = Fundamentals(base).judge("000010", "2023-04-01", "E1")    # 4분기 누적 줄만 있고 derived_q4 없음 → 없음
+    assert r["reason"] == "no_data" and r["fin_period_end"] == "2022-12-31"
+
+
+def test_v4_stale_and_empty_available_from():
+    fd = quarters()
+    assert fd.judge("000010", "2024-01-17", "E1")["reason"] == "stale"      # 2023-06-30 + 200일 초과
+    assert fd.judge("000010", "2024-01-16", "E1")["reason"] != "stale"
+    fd = Fundamentals([frow("2023-06-30", "op", 130, ""), frow("2022-06-30", "op", 100, "2022-08-16")])
+    assert fd.judge("000010", "2023-09-01", "E1")["fin_period_end"] == "2022-06-30"   # 빈 available_from 줄은 버림
+
+
+def test_v4_e2_and_eu():
+    fd = quarters(op_now=130, op_prev_q=110)                     # 최근 +30%, 앞 분기 +10%
+    assert fd.judge("000010", "2023-09-01", "E1")["ok"]
+    r = fd.judge("000010", "2023-09-01", "E2")
+    assert r["reason"] == "below" and abs(r["prev_op_yoy"] - 0.10) < 1e-9
+    fd = quarters(op_now=130, op_prev_q=145)                     # +30% / +45%
+    assert fd.judge("000010", "2023-09-01", "E2")["ok"]
+    assert fd.judge("000010", "2023-09-01", "EU", bull=False)["ok"]       # 강세장 아니면 25%
+    assert fd.judge("000010", "2023-09-01", "EU", bull=True)["reason"] == "below"   # 강세장 40% → 최근 +30% 탈락
+    assert quarters(op_now=150, op_prev_q=145).judge("000010", "2023-09-01", "EU", bull=True)["ok"]
+
+
+def test_v4_nodata_pass_only_for_uncomputable():
+    fd = quarters(fs_now="OFS")
+    assert not fd.judge("000010", "2023-09-01", "E2")["ok"]
+    assert fd.judge("000010", "2023-09-01", "E2", nodata_pass=True)["ok"]
+    assert fd.judge("999999", "2023-09-01", "E2", nodata_pass=True)["ok"]
+    assert not quarters(op_now=105).judge("000010", "2023-09-01", "E2", nodata_pass=True)["ok"]   # below 는 그대로 탈락
+
+
+def test_v4_l3_reproduction_check():
+    rep = "[1] 사다리\nL3 +20일선 3일 | 381 | 28.9% | 21.61% | -5.46% | 3.96 | 2.35% (2.94%) | 0.392 | 15.0 | 12.9% | -35.7% | 기간 | 34.9%\n"
+    assert run_v4.v3_numbers(rep) == ("381", "12.9%", "-35.7%")
+    assert run_v4.reproduces(("381", "12.9%", "-35.7%"), rep)[0]
+    assert not run_v4.reproduces(("380", "12.9%", "-35.7%"), rep)[0]
+    assert not run_v4.reproduces(("381", "12.9%", "-35.7%"), "")[0]
+
+
+def test_v4_ladder_keeps_v3_rules():
+    lad = {n: (kw, mode, ndp, j) for n, kw, mode, ndp, j, _ in run_v4.LADDER_V4}
+    assert lad["L3 v3 기준선"][0] == dict(run_v4.LADDER)["L3 +20일선 3일"] and lad["L3 v3 기준선"][1] is None
+    assert [lad[n][1] for n in ("L7 L3+E1", "L8 L3+E2", "L9 L8+EU", "L10 L6+E2")] == ["E1", "E2", "EU", "E2"]
+    assert lad["L10 L6+E2"][0]["rs_min"] == 90 and lad["L8n 민감도(참고)"][2] and not lad["L8n 민감도(참고)"][3]
+    p = E.Params()
+    assert (p.stop, p.be_r, p.tt6_low, gate.MDD_MAX, gate.N_MIN) == (0.06, 3.0, 0.30, 0.15, 100)
